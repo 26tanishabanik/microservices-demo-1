@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/profiler"
@@ -45,6 +46,34 @@ import (
 const (
 	listenPort  = "5050"
 	usdCurrency = "USD"
+)
+
+// Per-call deadlines for PlaceOrder's downstream RPCs (#3474). The frontend
+// sends PlaceOrder without a deadline, so without these a hung dependency holds
+// an order open indefinitely.
+//
+// Sized from production telemetry for checkout (Dec 2026), which keeps means,
+// 5-minute means and p95 bands but not p99 or per-call maxima: no edge's slowest
+// 5-minute mean exceeded 8 ms, and the slowest whole-PlaceOrder 5-minute mean
+// was 172 ms. Each deadline is over 100x what any of these calls was seen to
+// take, so it bounds an outage without cutting off a call production completes.
+//
+// None of these calls is retried: Charge and ShipOrder are not idempotent (each
+// call mints a new transaction or tracking ID), and production shows no errors
+// on the shipping and email edges for a retry to absorb.
+const (
+	// Charge: p95 5-10 ms. The longest budget, because a Charge cut short has
+	// an unknown outcome - the card may have been charged.
+	paymentTimeout = 3 * time.Second
+	// GetQuote and ShipOrder, each: p95 under 1 ms.
+	shippingTimeout = time.Second
+	// SendOrderConfirmation: mean 4.7 ms. It runs off the request path, so this
+	// bounds how long a send holds one of the slots below, not order latency.
+	emailTimeout = time.Second
+	// The same as emailservice's worker pool (max_workers=10); checkout is its
+	// only caller. Peak checkout traffic is 0.4 orders/s, so even with
+	// emailservice hung for the whole emailTimeout about 0.4 sends are in flight.
+	maxConcurrentEmails = 10
 )
 
 var log *logrus.Logger
@@ -83,6 +112,69 @@ type checkoutService struct {
 
 	paymentSvcAddr string
 	paymentSvcConn *grpc.ClientConn
+
+	timeouts callTimeouts
+	emails   *emailSender
+}
+
+// callTimeouts holds the per-call deadline for each downstream RPC that
+// PlaceOrder makes after preparing the order.
+type callTimeouts struct {
+	payment  time.Duration
+	shipping time.Duration
+	email    time.Duration
+}
+
+func newCheckoutService() *checkoutService {
+	return &checkoutService{
+		timeouts: callTimeouts{
+			payment:  paymentTimeout,
+			shipping: shippingTimeout,
+			email:    emailTimeout,
+		},
+		emails: newEmailSender(maxConcurrentEmails),
+	}
+}
+
+// emailSender runs order-confirmation sends in the background so PlaceOrder
+// never waits on emailservice. At most limit sends run at once; when every slot
+// is busy a confirmation is dropped rather than queued, so a slow or down
+// emailservice cannot grow goroutines or memory without bound.
+type emailSender struct {
+	slots    chan struct{}
+	inFlight sync.WaitGroup
+}
+
+func newEmailSender(limit int) *emailSender {
+	return &emailSender{slots: make(chan struct{}, limit)}
+}
+
+// tryGo starts send on a new goroutine if a slot is free and reports whether it
+// did. send gets a context that keeps ctx's values - the trace span and baggage,
+// so the RPC stays in the order's trace - but not its cancellation, because
+// gRPC cancels ctx as soon as PlaceOrder returns. send must bound its own
+// duration; the slot is held until it returns.
+func (s *emailSender) tryGo(ctx context.Context, send func(context.Context)) bool {
+	select {
+	case s.slots <- struct{}{}:
+	default:
+		return false
+	}
+	ctx = context.WithoutCancel(ctx)
+	s.inFlight.Add(1)
+	go func() {
+		defer func() {
+			<-s.slots
+			s.inFlight.Done()
+		}()
+		send(ctx)
+	}()
+	return true
+}
+
+// wait blocks until every send started by tryGo has returned.
+func (s *emailSender) wait() {
+	s.inFlight.Wait()
 }
 
 func main() {
@@ -107,7 +199,7 @@ func main() {
 		port = os.Getenv("PORT")
 	}
 
-	svc := new(checkoutService)
+	svc := newCheckoutService()
 	mustMapEnv(&svc.shippingSvcAddr, "SHIPPING_SERVICE_ADDR")
 	mustMapEnv(&svc.productCatalogSvcAddr, "PRODUCT_CATALOG_SERVICE_ADDR")
 	mustMapEnv(&svc.cartSvcAddr, "CART_SERVICE_ADDR")
@@ -237,7 +329,7 @@ func (cs *checkoutService) PlaceOrder(ctx context.Context, req *pb.PlaceOrderReq
 
 	prep, err := cs.prepareOrderItemsAndShippingQuoteFromCart(ctx, req.UserId, req.UserCurrency, req.Address)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, err.Error())
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 
 	total := pb.Money{CurrencyCode: req.UserCurrency,
@@ -277,13 +369,25 @@ func (cs *checkoutService) PlaceOrder(ctx context.Context, req *pb.PlaceOrderReq
 		Items:              prep.orderItems,
 	}
 
-	if err := cs.sendOrderConfirmation(ctx, req.Email, orderResult); err != nil {
-		log.Warnf("failed to send order confirmation to %q: %+v", req.Email, err)
-	} else {
-		log.Infof("order confirmation email sent to %q", req.Email)
-	}
+	cs.sendOrderConfirmationAsync(ctx, req.Email, orderResult)
 	resp := &pb.PlaceOrderResponse{Order: orderResult}
 	return resp, nil
+}
+
+// sendOrderConfirmationAsync sends the confirmation e-mail in the background.
+// The order is already complete, so a failed, slow or dropped e-mail is only
+// logged: it never fails or delays PlaceOrder.
+func (cs *checkoutService) sendOrderConfirmationAsync(ctx context.Context, email string, order *pb.OrderResult) {
+	started := cs.emails.tryGo(ctx, func(ctx context.Context) {
+		if err := cs.sendOrderConfirmation(ctx, email, order); err != nil {
+			log.Warnf("failed to send order confirmation to %q: %+v", email, err)
+			return
+		}
+		log.Infof("order confirmation email sent to %q", email)
+	})
+	if !started {
+		log.Warnf("dropped order confirmation to %q: too many e-mail sends in flight", email)
+	}
 }
 
 type orderPrep struct {
@@ -318,6 +422,8 @@ func (cs *checkoutService) prepareOrderItemsAndShippingQuoteFromCart(ctx context
 }
 
 func (cs *checkoutService) quoteShipping(ctx context.Context, address *pb.Address, items []*pb.CartItem) (*pb.Money, error) {
+	ctx, cancel := context.WithTimeout(ctx, cs.timeouts.shipping)
+	defer cancel()
 	shippingQuote, err := pb.NewShippingServiceClient(cs.shippingSvcConn).
 		GetQuote(ctx, &pb.GetQuoteRequest{
 			Address: address,
@@ -374,6 +480,8 @@ func (cs *checkoutService) convertCurrency(ctx context.Context, from *pb.Money, 
 }
 
 func (cs *checkoutService) chargeCard(ctx context.Context, amount *pb.Money, paymentInfo *pb.CreditCardInfo) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, cs.timeouts.payment)
+	defer cancel()
 	paymentResp, err := pb.NewPaymentServiceClient(cs.paymentSvcConn).Charge(ctx, &pb.ChargeRequest{
 		Amount:     amount,
 		CreditCard: paymentInfo})
@@ -384,6 +492,8 @@ func (cs *checkoutService) chargeCard(ctx context.Context, amount *pb.Money, pay
 }
 
 func (cs *checkoutService) sendOrderConfirmation(ctx context.Context, email string, order *pb.OrderResult) error {
+	ctx, cancel := context.WithTimeout(ctx, cs.timeouts.email)
+	defer cancel()
 	_, err := pb.NewEmailServiceClient(cs.emailSvcConn).SendOrderConfirmation(ctx, &pb.SendOrderConfirmationRequest{
 		Email: email,
 		Order: order})
@@ -391,6 +501,8 @@ func (cs *checkoutService) sendOrderConfirmation(ctx context.Context, email stri
 }
 
 func (cs *checkoutService) shipOrder(ctx context.Context, address *pb.Address, items []*pb.CartItem) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, cs.timeouts.shipping)
+	defer cancel()
 	resp, err := pb.NewShippingServiceClient(cs.shippingSvcConn).ShipOrder(ctx, &pb.ShipOrderRequest{
 		Address: address,
 		Items:   items})
